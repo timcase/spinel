@@ -13409,11 +13409,19 @@ const char *class_ruby_name(Compiler *c, int ci) {
      it here directly -- the class is leaf-keyed and has no enclosing-class
      chain to rebuild the path from (see register_ffi_decls) */
   if (c->classes[ci].ruby_name_cache) return c->classes[ci].ruby_name_cache;
-  /* collect ancestry: max 16 levels deep. An encloser that carries its
-     name (a class under a builtin, `module Comparable::Ext`, or one whose
-     leaf collided) gives the whole path above it. */
-  int chain[16]; int depth = 0;
-  for (int k = ci; k >= 0 && depth < 16; ) {
+  /* collect ancestry. An encloser that carries its name (a class under a
+     builtin, `module Comparable::Ext`, or one whose leaf collided) gives the
+     whole path above it. */
+  int chain_buf[16], *chain = chain_buf, depth = 0, cap = 16;
+  for (int k = ci; k >= 0 && depth < 1024; ) {
+    if (depth >= cap) {
+      int ncap = cap * 2;
+      int *nc = sp_xmalloc(sizeof(int) * (size_t)ncap);
+      memcpy(nc, chain, sizeof(int) * (size_t)depth);
+      if (chain != chain_buf) free(chain);
+      chain = nc;
+      cap = ncap;
+    }
     chain[depth++] = k;
     if (k != ci && c->classes[k].ruby_name_cache) break;
     k = c->classes[k].enclosing_class;
@@ -13421,7 +13429,7 @@ const char *class_ruby_name(Compiler *c, int ci) {
        `class Object; B = Class.new; end` B, not Object::B */
     if (k >= 0 && k == comp_core_class(c, CORE_OBJECT)) break;
   }
-  if (depth == 1) return c->classes[ci].name; /* top-level: no qualification needed */
+  if (depth == 1) { if (chain != chain_buf) free(chain); return c->classes[ci].name; } /* top-level: no qualification needed */
   /* Built once and kept on the class. This used to answer out of a shared
      static buffer, so the name was only good until the NEXT call -- and a
      caller that took it, emitted an expression, and then wrote it into a
@@ -13429,20 +13437,34 @@ const char *class_ruby_name(Compiler *c, int ci) {
      wrong class in a TypeError, and made every `is_a?` compare its receiver
      against itself (#4133). The name is derived from immutable class data, so
      caching it is also less work. */
-  if (c->classes[ci].ruby_name_cache) return c->classes[ci].ruby_name_cache;
-  char buf[256];
-  buf[0] = '\0';
+  if (c->classes[ci].ruby_name_cache) { if (chain != chain_buf) free(chain); return c->classes[ci].ruby_name_cache; }
+  size_t total = 0;
+  int parts = 0;
   for (int i = depth - 1; i >= 0; i--) {
     const char *seg = elab_class_walk_name(c, chain[i]);
     if (i == depth - 1 && i > 0 && c->classes[chain[i]].ruby_name_cache) seg = c->classes[chain[i]].ruby_name_cache;
     else if (!seg) continue;
-    if (buf[0]) strncat(buf, "::", sizeof(buf) - strlen(buf) - 1);
-    strncat(buf, seg, sizeof(buf) - strlen(buf) - 1);
+    if (parts++) total += 2;
+    total += strlen(seg);
   }
-  c->classes[ci].ruby_name_cache = sp_xstrdup(buf);
+  char *buf = sp_xmalloc(total + 1);
+  char *wp = buf;
+  parts = 0;
+  for (int i = depth - 1; i >= 0; i--) {
+    const char *seg = elab_class_walk_name(c, chain[i]);
+    if (i == depth - 1 && i > 0 && c->classes[chain[i]].ruby_name_cache) seg = c->classes[chain[i]].ruby_name_cache;
+    else if (!seg) continue;
+    if (parts++) { memcpy(wp, "::", 2); wp += 2; }
+    size_t sl = strlen(seg);
+    memcpy(wp, seg, sl);
+    wp += sl;
+  }
+  *wp = '\0';
+  c->classes[ci].ruby_name_cache = buf;
   c->classes[ci].ruby_name_derived = 1;
   if (depth > 1 && (c->classes[chain[depth - 1]].ruby_name_cache || strstr(buf, "__")))
     comp_class_path_moved_at(ci);
+  if (chain != chain_buf) free(chain);
   return c->classes[ci].ruby_name_cache;
 }
 
@@ -14197,6 +14219,17 @@ static void emit_ivar_renumber_dispatch(Compiler *c, Buf *b) {
     buf_printf(b, "    case %d: sp_%s_ivar_renumber((sp_%s *)o); break;\n", i, c->classes[i].c_name, c->classes[i].c_name);
   }
   buf_puts(b, "  }\n}\n");
+  /* An exception's cls_id field is the runtime's class table index, not its
+     class's: the rollover finds the class as a boxed dispatch does */
+  int exc = 0;
+  for (int i = 0; i < c->nclasses && !exc; i++)
+    exc = ivar_order(c, i) == IVAR_ORD_RANKS && class_is_exc_subclass(c, i);
+  if (exc)
+    buf_puts(b, "SP_UNUSED static int sp_exc_user_cls_id(sp_RbVal v);\n"
+                "static void sp_ivar_renumber_exc(int cls_id, void *o) {\n"
+                "  (void)cls_id;\n"
+                "  sp_ivar_renumber(sp_exc_user_cls_id(sp_box_obj(o, SP_BUILTIN_EXCEPTION)), o);\n"
+                "}\n");
 }
 
 /* A class needs a GC scan iff any ivar holds a heap reference. A String range
@@ -17032,7 +17065,9 @@ static void emit_conv_bridge(Compiler *c, Buf *b, const char *mname, TyKind want
    Compiler.uses_kw_to_hash; sp_kw_splat_conv judges the answer), or a boxed
    `&` operand through its #to_proc (row 6, Compiler.uses_blk_conv;
    sp_poly_blk_conv judges the answer), or a Regexp.try_convert argument
-   through its #to_regexp (row 7, Compiler.uses_re_conv). */
+   through its #to_regexp (row 7, Compiler.uses_re_conv), or a Kernel#Rational
+   argument through its #to_r (row 8), else its #to_int (row 0)
+   (Compiler.uses_rat_conv; sp_poly_kernel_rational judges the answer). */
 static const char *kconv_name(int w) {
   switch (w) {
     case 0: return "to_int";
@@ -17042,11 +17077,13 @@ static const char *kconv_name(int w) {
     case 5: return "to_hash";
     case 6: return "to_proc";
     case 7: return "to_regexp";
+    case 8: return "to_r";
     default: return NULL;
   }
 }
 static int kconv_row_wanted(Compiler *c, int w) {
-  return w == 5 ? c->uses_kw_to_hash : w == 6 ? c->uses_blk_conv : w == 7 ? c->uses_re_conv : w < 4 && c->uses_kconv;
+  return w == 5 ? c->uses_kw_to_hash : w == 6 ? c->uses_blk_conv : w == 7 ? c->uses_re_conv :
+         w == 8 ? c->uses_rat_conv : (w < 4 && c->uses_kconv) || (w == 0 && c->uses_rat_conv);
 }
 static void emit_kconv_row(Compiler *c, int i, int w, int *rows, Buf *b) {
   int tmi = -1;
@@ -17066,7 +17103,7 @@ static void emit_kconv_row(Compiler *c, int i, int w, int *rows, Buf *b) {
 }
 static void emit_kconv_bridge(Compiler *c, Buf *b) {
   for (int i = 0; i < c->nclasses; i++) {
-    for (int w = 0; w < 8; w++) {
+    for (int w = 0; w < 9; w++) {
       if (!kconv_row_wanted(c, w)) continue;
       int tmi = -1;
       int callee = conv_bridge_callee(c, i, kconv_name(w), TY_UNKNOWN, 1, &tmi);
@@ -17110,7 +17147,7 @@ static void emit_kconv_bridge(Compiler *c, Buf *b) {
                    rn ? rn : c->classes[i].name);
       }
     }
-    for (int w = 5; w < 8; w++)
+    for (int w = 5; w < 9; w++)
       if (kconv_row_wanted(c, w)) emit_kconv_row(c, i, w, &rows, b);
     if (rows) buf_puts(b, "      default: return 0;\n    }\n");
   }
@@ -17749,7 +17786,7 @@ static void emit_obj_inspect_dispatch(Compiler *c, Buf *b) {
   emit_conv_bridge(c, b, "to_path", TY_STRING,
                    "static const char *sp_obj_to_path_sw(int cls_id, void *p)",
                    TY_STRING, "return NULL;");
-  if (c->uses_kconv || c->uses_kw_to_hash || c->uses_blk_conv || c->uses_re_conv) emit_kconv_bridge(c, b);
+  if (c->uses_kconv || c->uses_kw_to_hash || c->uses_blk_conv || c->uses_re_conv || c->uses_rat_conv) emit_kconv_bridge(c, b);
   emit_obj_cls_name_rt(c, b);
   /* the switch is built aside: the walk's table, built with it, comes first */
   Buf sw = {0}, irows = {0};
@@ -22458,7 +22495,7 @@ static void emit_regex_section(Compiler *c, Buf *b) {
     buf_puts(b, "  sp_obj_to_int_fn = sp_obj_to_int_sw;\n");
     buf_puts(b, "  sp_obj_to_str_fn = sp_obj_to_str_sw;\n");
     buf_puts(b, "  sp_obj_to_path_fn = sp_obj_to_path_sw;\n");
-    if (c->uses_kconv || c->uses_kw_to_hash || c->uses_blk_conv || c->uses_re_conv) buf_puts(b, "  sp_obj_conv_fn = sp_obj_conv_sw;\n");
+    if (c->uses_kconv || c->uses_kw_to_hash || c->uses_blk_conv || c->uses_re_conv || c->uses_rat_conv) buf_puts(b, "  sp_obj_conv_fn = sp_obj_conv_sw;\n");
   }
   if (c->nclasses > 0) buf_puts(b, "  sp_obj_cls_name_fn = sp_obj_cls_name_rt;\n");
   if (program_has_blank_slate(c)) buf_puts(b, "  sp_blank_slate_fn = sp_blank_slate_rt;\n");   /* #12789 */
@@ -29474,7 +29511,7 @@ char *codegen_program(const NodeTable *nt) {
     buf_puts(&b, "static sp_int sp_obj_to_int_sw(int cls_id, void *p, int *ok) SP_COLD SP_NOINLINE;\n");
     buf_puts(&b, "static sp_RbVal sp_obj_to_str_sw(int cls_id, void *p, int *found) SP_COLD SP_NOINLINE;\n");
     buf_puts(&b, "static const char *sp_obj_to_path_sw(int cls_id, void *p) SP_COLD SP_NOINLINE;\n");
-    if (c->uses_kconv || c->uses_kw_to_hash || c->uses_blk_conv || c->uses_re_conv)
+    if (c->uses_kconv || c->uses_kw_to_hash || c->uses_blk_conv || c->uses_re_conv || c->uses_rat_conv)
       buf_puts(&b, "static int sp_obj_conv_sw(int cls_id, void *p, int which, sp_RbVal *out) SP_COLD SP_NOINLINE;\n");
   }
   if (c->nclasses > 0) buf_puts(&b, "static const char *sp_obj_cls_name_rt(int cls_id) SP_COLD SP_NOINLINE;\n");

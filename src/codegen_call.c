@@ -3951,12 +3951,24 @@ void emit_upto_recv(Compiler *c, int recv, int lim, Buf *b) {
   }
   emit_int_recv_named(c, recv, "upto", b);
 }
+/* A Kernel#Rational operand of known type that converts through its own
+   #to_r or #to_int (an_rational_operand_own_conv) */
+static int rat_program_obj(Compiler *c, int node) {
+  return repr_of(c, node).kind != RK_BOXED && an_rational_operand_own_conv(c, repr_as_ty(c, node));
+}
 /* Kernel#Rational's argument: as emit_rat_coerce, but a boxed nil is the
    TypeError Rational(nil) raises rather than the integer 0. */
 static void emit_rat_kernel_arg(Compiler *c, int node, Buf *b) {
   /* a String parses as Rational(String) does, not as its address */
   if (repr_as_ty(c, node) == TY_STRING) {
     buf_puts(b, "sp_str_to_r_strict("); emit_str_expr(c, node, b); buf_puts(b, ")");
+    return;
+  }
+  /* an object of the program's classes converts through its own #to_r or
+     #to_int, as a boxed one does (sp_kernel_rational_obj), where its
+     pointer was read as the integer */
+  if (rat_program_obj(c, node)) {
+    buf_puts(b, "sp_poly_kernel_rational_arg("); emit_boxed(c, node, b); buf_puts(b, ")");
     return;
   }
   if (repr_of(c, node).kind == RK_BOXED) {
@@ -7151,6 +7163,23 @@ int emit_op_kernel_numeric(Compiler *c, const BopCtx *x, Buf *b) {
                       " sp_convert_failed ? sp_box_nil() : sp_box_rational(_t%d); })", tr9, tr9, tr9, tr9);
       return 1;
     }
+    /* Two operands, one of them an object of the program's classes, whose
+       conversion runs its own code: both are taken first, boxed and held,
+       in source order (a conversion may change what the later argument
+       reads), and the runtime's reader (sp_poly_kernel_rational_v) then
+       converts them as CRuby does, a String's text read before an object's
+       #to_r runs, and an operand that is no number raising "not an integer"
+       unless the program may convert it itself (strict, as the branch below). Not beside a Complex of known type, which has its own
+       arm, nor with an exception: keyword. */
+    if (!soft_convert_r && argc == 2 && (rat_program_obj(c, argv[0]) || rat_program_obj(c, argv[1])) &&
+        repr_as_ty(c, argv[0]) != TY_COMPLEX && repr_as_ty(c, argv[1]) != TY_COMPLEX) {
+      int ta = ++g_tmp, tb = ++g_tmp, boxed = repr_of(c, id).kind == RK_BOXED;
+      buf_printf(b, "({ sp_RbVal _t%d = ", ta); emit_boxed(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", ta, tb); emit_boxed(c, argv[1], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); %ssp_poly_kernel_rational_v(_t%d, _t%d, 2, %d)%s; })",
+                 tb, boxed ? "" : "sp_poly_kernel_rational(", ta, tb, !an_rational_conv_maybe(c), boxed ? "" : ")");
+      return 1;
+    }
     /* A boxed argument, which may hold a Bignum or a big Rational, answers
        the boxed Rational (infer types the call poly), big when it has to be:
        an sp_Rational cannot hold a Bignum's value. */
@@ -7286,8 +7315,10 @@ int emit_op_kernel_numeric(Compiler *c, const BopCtx *x, Buf *b) {
        typed or boxed: the TypeError CRuby raises, where a typed one was cast
        to an integer. Not in a program that may answer to_r or to_int itself
        (an_rational_conv_maybe), which CRuby would call, nor with an exception:
-       keyword. */
-    if (argc == 1 && !soft_convert_r && !an_rational_conv_maybe(c)) {
+       keyword -- but an object of the program's classes takes this path
+       there too, converting through its own #to_r or #to_int first
+       (sp_kernel_rational_obj). */
+    if (argc == 1 && !soft_convert_r && (!an_rational_conv_maybe(c) || rat_program_obj(c, argv[0]))) {
       TyKind t0 = repr_as_ty(c, argv[0]);
       if (repr_of(c, argv[0]).kind == RK_BOXED ||
           (t0 != TY_INT && t0 != TY_BIGINT && t0 != TY_FLOAT && t0 != TY_RATIONAL && t0 != TY_COMPLEX &&
@@ -7297,15 +7328,38 @@ int emit_op_kernel_numeric(Compiler *c, const BopCtx *x, Buf *b) {
         return 1;
       }
     }
+    /* (in such a program: a program's object through its own conversions,
+       any other value as before) */
     if (argc == 1 && repr_of(c, argv[0]).kind == RK_BOXED) {
-      emit_rat_kernel_arg(c, argv[0], b);
+      buf_puts(b, "sp_poly_kernel_rational1_conv("); emit_expr(c, argv[0], b); buf_puts(b, ")");
+      return 1;
+    }
+    /* An object of the program's classes with `exception: false`: nil where
+       its conversion fails, raises or is missing, as CRuby answers (the call
+       is typed boxed, conv_arg_can_answer_nil) */
+    if (argc == 1 && soft_convert_r && rat_program_obj(c, argv[0]) && repr_of(c, id).kind == RK_BOXED) {
+      int th = ++g_tmp, tr = ++g_tmp;
+      buf_printf(b, "({ int _t%d = 0; sp_Rational _t%d = sp_kernel_rational_obj(", th, tr);
+      emit_boxed(c, argv[0], b);
+      buf_printf(b, ", 2, &_t%d); _t%d == 1 ? sp_box_rational(_t%d) : sp_box_nil(); })", th, th, tr);
       return 1;
     }
     /* Rational(a, b) with a Float or Rational operand: the exact quotient of
        the two values (sp_rational_div raises ZeroDivisionError at b == 0). */
     if (argc == 2 && (repr_as_ty(c, argv[0]) == TY_FLOAT || repr_as_ty(c, argv[1]) == TY_FLOAT ||
                       repr_as_ty(c, argv[0]) == TY_RATIONAL || repr_as_ty(c, argv[1]) == TY_RATIONAL ||
-                      repr_as_ty(c, argv[0]) == TY_POLY || repr_as_ty(c, argv[1]) == TY_POLY)) {
+                      repr_as_ty(c, argv[0]) == TY_POLY || repr_as_ty(c, argv[1]) == TY_POLY ||
+                      /* (a program's object, through its #to_r or #to_int: emit_rat_kernel_arg) */
+                      rat_program_obj(c, argv[0]) || rat_program_obj(c, argv[1]))) {
+      /* (an object's conversion runs its own code: the two in order, the
+         first before the second, which a call's arguments do not promise) */
+      if (rat_program_obj(c, argv[0]) || rat_program_obj(c, argv[1])) {
+        int ta = ++g_tmp, tb = ++g_tmp;
+        buf_printf(b, "({ sp_Rational _t%d = ", ta); emit_rat_kernel_arg(c, argv[0], b);
+        buf_printf(b, "; sp_Rational _t%d = ", tb); emit_rat_kernel_arg(c, argv[1], b);
+        buf_printf(b, "; sp_rational_div(_t%d, _t%d); })", ta, tb);
+        return 1;
+      }
       buf_puts(b, "sp_rational_div(");
       emit_rat_kernel_arg(c, argv[0], b);
       buf_puts(b, ", ");
@@ -10002,6 +10056,61 @@ static void bi_generic_owner_test(const char *cls, const char *name, int tv, Buf
 static int spread_pattern_pred(const char *name) {
   return sp_streq(name, "any?") || sp_streq(name, "all?") || sp_streq(name, "none?") || sp_streq(name, "one?");
 }
+/* Kernel's functions that take any count of arguments past some (puts, print, p) */
+static int kernel_fn_any_count(const char *name) {
+  int lo = 0, hi = 0;
+  return (builtin_kernel_fn_span(name, 0, &lo, &hi) || builtin_name_arity_span(name, 0, &lo, &hi)) && hi < 0;
+}
+/* The bare Kernel function `name` given the list in temp `lt` as its splat, its answer boxed into `_t<tr>`: a
+   dispatch's default (emit_poly_builtin_default_spread). An instance of a class in lack[0..nlack) raises
+   NoMethodError, as the default did. With `io`, a receiver `_t<tv>` that is an IO takes IO's puts or print of each
+   element instead. 0 where the function's emission refuses. */
+static int emit_kernel_fn_whole_splat(Compiler *c, int id, const char *name, int io, int tv, int lt, int tr,
+                                      int label, const int *lack, int nlack, Buf *b) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int lv = nt_new_node(nt, "LocalVariableReadNode");
+  int sp = nt_new_node(nt, "SplatNode");
+  int an = nt_new_node(nt, "ArgumentsNode");
+  int kc = nt_new_node(nt, "CallNode");
+  if (lv < 0 || sp < 0 || an < 0 || kc < 0) return 0;
+  nt_node_set_str(nt, lv, "name", "__spinel_splat_list");
+  nt_node_set_ref(nt, sp, "expression", lv);
+  nt_node_set_arr(nt, an, "arguments", &sp, 1);
+  nt_node_set_ref(nt, kc, "receiver", -1);
+  nt_node_set_str(nt, kc, "name", name);
+  nt_node_set_ref(nt, kc, "arguments", an);
+  nt_node_set_int(nt, kc, "kernel_recv", 1);
+  nt_node_set_int(nt, kc, "line", nt_int(nt, id, "line", 0));
+  nt_mark_builtin_call(nt, kc);
+  comp_grow_node_arrays(c);
+  comp_set_ntype(c, lv, TY_POLY_ARRAY);
+  comp_set_ntype(c, sp, TY_POLY_ARRAY);
+  comp_set_ntype(c, kc, TY_POLY);
+  int slot = view_bind(lv, "_t%d", lt);
+  Buf one; memset(&one, 0, sizeof one);
+  Buf *sv_pre = g_pre, pre; memset(&pre, 0, sizeof pre);
+  g_pre = &pre;
+  emit_boxed(c, kc, &one);
+  g_pre = sv_pre;
+  view_unbind(slot);
+  if (!one.p) { free(pre.p); return 0; }
+  if (label) buf_puts(b, " default:");
+  for (int k = 0; k < nlack; k++)
+    buf_printf(b, " if (_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == %d) { sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break; }",
+               tv, tv, lack[k], name, tv);
+  if (io) {
+    int puts = sp_streq(name, "puts");
+    buf_printf(b, " if (_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_IO && _t%d.v.p) {"
+                  " for (sp_int _i = 0; _i < _t%d->len; _i++) %s(_t%d, sp_PolyArray_get(_t%d, _i));",
+               tv, tv, tv, lt, puts ? "sp_poly_puts_to" : "sp_poly_print_to", tv, lt);
+    if (puts) buf_printf(b, " if (_t%d->len == 0) sp_poly_puts_nl_to(_t%d);", lt, tv);
+    else if (g_uses_ors) buf_printf(b, " sp_File_print_ors((sp_File *)_t%d.v.p);", tv);
+    buf_printf(b, " _t%d = sp_box_nil(); break; }", tr);
+  }
+  buf_printf(b, " { %s_t%d = %s; } break;", pre.p ? pre.p : "", tr, one.p);
+  free(pre.p); free(one.p);
+  return 1;
+}
 static int emit_poly_builtin_default_spread(Compiler *c, int id, int recv, const char *name,
                                             int argc, const int *argv, const int *atmp,
                                             TyKind ret, int tv, int tr, int label, Buf *b) {
@@ -10029,6 +10138,22 @@ static int emit_poly_builtin_default_spread(Compiler *c, int id, int recv, const
      counts are the function's: the instance methods' table lists Integer as Object's, of any count) */
   int kfn = !uni && !nt_str(nt, id, "vis_enforce") && nt_str(nt, id, "send_blind") &&
             builtin_kernel_fn_span(name, 0, &lo, &hi);
+  /* (a Kernel function of any count, `t.__send__(:puts, *list)` beside a program class's own puts, the list longer
+     than the arms per count: the bare function given the whole list, Kernel's on every receiver but an IO, which
+     takes IO's own puts or print. It raised NoMethodError for the receivers that do not define it, where CRuby's
+     send runs Kernel's) */
+  if (!uni && !kfn && argc == 1 && ret == TY_POLY && tr >= 0 && !nt_str(nt, id, "vis_enforce") &&
+      nt_str(nt, id, "send_blind") && kernel_private_method(name) && kernel_fn_any_count(name) &&
+      (nt_ref(nt, id, "block") < 0 || builtin_read_ignores_block(name))) {
+    const char *own[8];
+    int no = builtin_recv_owner_classes(name, own, 8);
+    int io = no == 1 && sp_streq(own[0], "IO") && (sp_streq(name, "puts") || sp_streq(name, "print"));
+    /* (an instance of a class without Kernel's function, a blank slate or one that undefines it, raises as the
+       default did: the test ahead of the arm) */
+    int lack[16], nl = cplan_kernel_lacking_classes(c, recv, name, lack, 16);
+    if (nl >= 0 && (no == 0 || io) && emit_kernel_fn_whole_splat(c, id, name, io, tv, atmp[0], tr, label, lack, nl, b))
+      return 1;
+  }
   if (!uni && ((ret != TY_POLY && ret != TY_POLY_ARRAY) || poly_splat_keyed(name) ||
                (!kfn && !builtin_name_arity_span(name, 0, &lo, &hi)) || hi < 0 || hi > 2 || lo > hi))
     return 0;
@@ -10145,8 +10270,10 @@ int emit_poly_builtin_default(Compiler *c, int id, int recv, const char *name,
   if (spl && (universal_object_method(name) || spread_pattern_pred(name)) &&
       emit_poly_builtin_default_spread(c, id, recv, name, argc, argv, atmp, ret, tv, tr, label, b))
     return 1;
-  if (emit_poly_builtin_default_at(c, id, recv, name, argc, argv, atmp, atmp_ty, atmp_h, ret, tv, tr, label, b))
-    return 1;
+  int sv_kd = g_kernel_send_default; g_kernel_send_default = id;
+  int dat = emit_poly_builtin_default_at(c, id, recv, name, argc, argv, atmp, atmp_ty, atmp_h, ret, tv, tr, label, b);
+  g_kernel_send_default = sv_kd;
+  if (dat) return 1;
   if (emit_poly_builtin_default_generic(c, id, recv, name, argc, argv, atmp, atmp_ty, ret, tv, tr, label, b))
     return 1;
   /* (any other builtin name, where neither took the splat: by the list's length) */
