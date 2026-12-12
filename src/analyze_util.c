@@ -9989,12 +9989,14 @@ static int md_core_name(const char *n) {
 }
 
 /* Does the program bind a constant leaf-named `n` other than by a class
-   header (`X = …`, `A::X ||= …`), or call const_set, so that the name
-   may stand for another class than the header that spells it? */
+   header (`X = …`, `A::X ||= …`, `X, Y = …`), or call const_set, so
+   that the name may stand for another class than the header that
+   spells it? */
 static int md_const_rebound(const NodeTable *nt, const char *n) {
   static const NodeKind named[] = {
     NK_ConstantWriteNode, NK_ConstantOrWriteNode, NK_ConstantAndWriteNode,
-    NK_ConstantOperatorWriteNode
+    NK_ConstantOperatorWriteNode, NK_ConstantTargetNode,
+    NK_ConstantPathTargetNode
   };
   static const NodeKind pathed[] = {
     NK_ConstantPathWriteNode, NK_ConstantPathOrWriteNode,
